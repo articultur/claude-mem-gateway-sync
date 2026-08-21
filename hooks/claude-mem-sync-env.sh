@@ -32,6 +32,13 @@ SETTINGS="$MEM_DIR/settings.json"
 ENVFILE="$MEM_DIR/.env"
 PIDFILE="$MEM_DIR/worker.pid"
 LOG="$MEM_DIR/logs/claude-mem-env-sync.log"
+# Log rotation: keep last 2000 lines if >1MB
+if [ -f "$LOG" ]; then
+  _logsize=$(wc -c < "$LOG" 2>/dev/null || echo 0)
+  if [ "$_logsize" -gt 1048576 ] 2>/dev/null; then
+    tail -2000 "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+  fi
+fi
 LOCKDIR="$ENVFILE.lock.d"
 
 # ---- Configurable: gateway log file paths ----
@@ -45,6 +52,13 @@ GATEWAY_LOG_PATHS=(
 )
 
 umask 077
+# OS detection for cross-platform compatibility
+_OS=$(uname -s)
+case "$_OS" in
+  Darwin) _stat_fmt="-f%m" ;;
+  Linux)  _stat_fmt="-c%Y" ;;
+  *)      _stat_fmt="-f%m" ;;  # fallback to BSD
+esac
 ts() { date "+%Y-%m-%d %H:%M:%S"; }
 
 _is_local() { case "$1" in http://127.0.0.1:*|http://localhost:*|http://[::1]:*) return 0;; *) return 1;; esac; }
@@ -116,7 +130,14 @@ except: pass' 2>/dev/null)
     case "$_cb" in http://127.0.0.1:*|http://localhost:*) ;; *) continue ;; esac
     _cbport=$(printf '%s' "$_cb" | grep -oE '[0-9]+$')
     # Only include ports that are actually listening
-    lsof -nP -iTCP:"$_cbport" -sTCP:LISTEN >/dev/null 2>&1 || continue
+    if command -v lsof >/dev/null 2>&1; then
+      lsof -nP -iTCP:"$_cbport" -sTCP:LISTEN >/dev/null 2>&1 || continue
+    elif [ "$_OS" = "Linux" ] && [ -f /proc/net/tcp ]; then
+      # Best-effort /proc/net/tcp check (hex port, may need root)
+      _hexport=$(printf '%04X' "$_cbport")
+      grep -qE "^\s*[0-9]+:\s+[0-9A-F]+:[0-9A-F]+\s+[0-9A-F]+:${_hexport}\s+0A" /proc/net/tcp 2>/dev/null || continue
+    fi
+    # If neither lsof nor /proc/net/tcp is available, skip the port check (don't block)
     _cands="${_cands}${_cp}|${_cp_parsed}
 "
   done < <(ps -axo pid,lstart,command 2>/dev/null | grep 'engine/bin/claude\|claude-code\|ccsw' | grep 'ANTHROPIC_BASE_URL' | grep -v grep)
@@ -233,7 +254,7 @@ fi
 if ! mkdir "$LOCKDIR" 2>/dev/null; then
   # Lock may be stale from a crashed process — steal if >60s old
   if [ -d "$LOCKDIR" ]; then
-    _age=$(( $(date +%s) - $(stat -f%m "$LOCKDIR" 2>/dev/null || echo 0) ))
+    _age=$(( $(date +%s) - $(stat $_stat_fmt "$LOCKDIR" 2>/dev/null || echo 0) ))
     [ "$_age" -lt 60 ] && { echo "[sync] [$(ts)] SKIP: lock held (concurrent session or unexpired), first session handles it" >> "$LOG"; exit 0; }
     rm -rf "$LOCKDIR"; mkdir "$LOCKDIR" 2>/dev/null || { echo "[sync] [$(ts)] SKIP: lock steal failed" >> "$LOG"; exit 0; }
   else
@@ -246,19 +267,27 @@ changed=0
 
 # ---------- 1) Sync settings.json: CLAUDE_MEM_MODEL ----------
 NEW_SETTINGS=$(python3 - "$SETTINGS" "$MODEL" <<'PY' 2>/dev/null
-import json, sys
+import json, sys, os
 path, model = sys.argv[1], sys.argv[2]
-d = json.load(open(path))
-old = d.get("CLAUDE_MEM_MODEL")
-if old == model:
-    print("UNCHANGED")
-else:
-    d["CLAUDE_MEM_MODEL"] = model
-    d["CLAUDE_MEM_CLAUDE_AUTH_METHOD"] = "gateway"
+if not os.path.exists(path):
+    d = {"CLAUDE_MEM_MODEL": model, "CLAUDE_MEM_CLAUDE_AUTH_METHOD": "gateway"}
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "w") as f:
         json.dump(d, f, indent=2, ensure_ascii=False)
         f.write("\n")
-    print(f"CHANGED {old!r} -> {model!r}")
+    print(f"CHANGED None -> {model!r} (created)")
+else:
+    d = json.load(open(path))
+    old = d.get("CLAUDE_MEM_MODEL")
+    if old == model:
+        print("UNCHANGED")
+    else:
+        d["CLAUDE_MEM_MODEL"] = model
+        d["CLAUDE_MEM_CLAUDE_AUTH_METHOD"] = "gateway"
+        with open(path, "w") as f:
+            json.dump(d, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        print(f"CHANGED {old!r} -> {model!r}")
 PY
 )
 
@@ -272,6 +301,7 @@ else
 fi
 if [ "$cur_url" != "$BASE_URL" ] || [ "$cur_tok" != "$TOKEN" ] || [ ! -f "$ENVFILE" ]; then
   [ -f "$ENVFILE" ] && cp "$ENVFILE" "$ENVFILE.bak-sync-latest" 2>/dev/null
+  [ -f "$ENVFILE.bak-sync-latest" ] && chmod 600 "$ENVFILE.bak-sync-latest" 2>/dev/null
   # Clean old backups (>1 day), keep only latest
   find "$MEM_DIR" -maxdepth 1 -name '.env.bak-*' ! -name '.env.bak-sync-latest' -mtime +1 -delete 2>/dev/null
   _tmp="$ENVFILE.tmp.$$"
@@ -303,49 +333,100 @@ esac
 
 # ---------- 4) Worker restart on config change (with debounce) ----------
 if [ "$changed" = "1" ]; then
+  skip_kill=0
   _now=$(date +%s)
   if [ -f "$MEM_DIR/.last-restart" ]; then
     _last=$(cat "$MEM_DIR/.last-restart" 2>/dev/null)
     if [ -n "$_last" ] && [ $((_now - _last)) -lt 10 ]; then
-      echo "[sync] [$(ts)] DEBOUNCE: last restart <$((_now-_last))s ago, skipping kill (prevents MODEL flip kill-storm)" >> "$LOG"
-      echo "$_now" > "$MEM_DIR/.last-restart"
-      exit 0
+      skip_kill=1
+      echo "[sync] [$(ts)] DEBOUNCE: last restart <$((_now-_last))s ago, skipping kill (will still sync env)" >> "$LOG"
     fi
   fi
-  echo "$_now" > "$MEM_DIR/.last-restart"
-  wpid=""
-  [ -f "$PIDFILE" ] && wpid=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('pid',''))" "$PIDFILE" 2>/dev/null)
-  if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null; then
-    kill -TERM "$wpid" 2>/dev/null
-    for _ in 1 2 3 4 5 6 7 8; do
-      kill -0 "$wpid" 2>/dev/null || break
+  if [ "$skip_kill" = "0" ]; then
+    echo "$_now" > "$MEM_DIR/.last-restart"
+  fi
+  if [ "$skip_kill" = "0" ]; then
+    wpid=""
+    [ -f "$PIDFILE" ] && wpid=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('pid',''))" "$PIDFILE" 2>/dev/null)
+    if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null; then
       kill -TERM "$wpid" 2>/dev/null
-      sleep 0.5
-    done
-    kill -0 "$wpid" 2>/dev/null && kill -KILL "$wpid" 2>/dev/null
-  fi
-  rm -f "$PIDFILE"
+      for _ in 1 2 3 4 5 6 7 8; do
+        kill -0 "$wpid" 2>/dev/null || break
+        kill -TERM "$wpid" 2>/dev/null
+        sleep 0.5
+      done
+      kill -0 "$wpid" 2>/dev/null && kill -KILL "$wpid" 2>/dev/null
+    fi
+    rm -f "$PIDFILE"
 
-  # Pre-clean residual chroma orphans before worker respawn
-  # Without this, kill -KILL orphanes prior-gen chroma processes that still hold
-  # the chroma data-dir — multiple concurrent writers corrupt the persistence layer.
-  _orphans=$(pgrep -f "chroma-mcp --client-type persistent" 2>/dev/null)
-  if [ -n "$_orphans" ]; then
-    for _cp in $_orphans; do
-      _cpp=$(ps -o ppid= -p "$_cp" 2>/dev/null | tr -d ' ')
-      kill -TERM "$_cp" 2>/dev/null
-      [ -n "$_cpp" ] && [ "$_cpp" != "1" ] && kill -TERM "$_cpp" 2>/dev/null
+    # Pre-clean residual chroma orphans before worker respawn
+    # Only kill chroma processes whose parent is the claude-mem supervisor (not arbitrary uvx)
+    _sup_pid=$(pgrep -f "claude-mem.*supervisor" 2>/dev/null | head -1)
+    _orphans=$(pgrep -f "chroma-mcp --client-type persistent" 2>/dev/null)
+    if [ -n "$_orphans" ]; then
+      for _cp in $_orphans; do
+        _cpp=$(ps -o ppid= -p "$_cp" 2>/dev/null | tr -d ' ')
+        kill -TERM "$_cp" 2>/dev/null
+        [ -n "$_cpp" ] && [ "$_cpp" != "1" ] && kill -TERM "$_cpp" 2>/dev/null
+      done
+      sleep 1
+      for _cp in $(pgrep -f "chroma-mcp --client-type persistent" 2>/dev/null); do
+        kill -KILL "$_cp" 2>/dev/null
+      done
+      # Only kill uvx processes that are children of the chroma-mcp we just cleaned
+      if [ -n "$_sup_pid" ]; then
+        for _uvx in $(pgrep -f "uvx --python" 2>/dev/null); do
+          _uvx_ppid=$(ps -o ppid= -p "$_uvx" 2>/dev/null | tr -d ' ')
+          # Check if this uvx is a descendant of the supervisor
+          _ancestor=$(ps -o ppid= -p "$_uvx_ppid" 2>/dev/null | tr -d ' ')
+          [ "$_ancestor" = "$_sup_pid" ] || [ "$_uvx_ppid" = "$_sup_pid" ] && kill -KILL "$_uvx" 2>/dev/null
+        done
+      fi
+      echo "[sync] [$(ts)] cleared orphan chroma processes before worker respawn" >> "$LOG"
+    fi
+
+    # Verify worker respawns after restart
+    sleep 2
+    _respawned=0
+    for _i in $(seq 1 5); do
+      _hresp=$(curl -s -m 2 http://127.0.0.1:37777/health 2>/dev/null)
+      if [ -n "$_hresp" ]; then
+        _respawned=1
+        break
+      fi
+      sleep 1
     done
-    sleep 1
-    for _cp in $(pgrep -f "chroma-mcp --client-type persistent" 2>/dev/null); do
-      kill -KILL "$_cp" 2>/dev/null
-    done
-    pkill -KILL -f "uvx --python 3.13 --with onnxruntime" 2>/dev/null
-    echo "[sync] [$(ts)] cleared orphan chroma processes before worker respawn" >> "$LOG"
-  fi
-  echo "[sync] [$(ts)] worker (pid=$wpid) terminated to reload (http=$_code); next tool call respawns" >> "$LOG"
+    if [ "$_respawned" = "1" ]; then
+      echo "[sync] [$(ts)] worker respawn confirmed (attempt $_i)" >> "$LOG"
+    else
+      echo "[sync] [$(ts)] WARN: worker not responding after 5 attempts — may need manual intervention" >> "$LOG"
+    fi
+
+    echo "[sync] [$(ts)] worker (pid=$wpid) terminated to reload (http=$_code); next tool call respawns" >> "$LOG"
+  fi   # end of skip_kill conditional
 else
   echo "[sync] [$(ts)] no change (BASE_URL=$BASE_URL http=$_code, probed[$_probed])" >> "$LOG"
+fi
+
+# ---- Version self-check (non-blocking) ----
+_version_file="$HOME/.claude/hooks/.claude-mem-gateway-sync.version"
+_ver_check_ok=0
+if [ -f "$_version_file" ]; then
+  _local_ver=$(cat "$_version_file" 2>/dev/null)
+  # Cache check result for 24h
+  _cache_file="$MEM_DIR/.version-check-cache"
+  _check_needed=1
+  if [ -f "$_cache_file" ]; then
+    _cache_age=$(( $(date +%s) - $(stat $_stat_fmt "$_cache_file" 2>/dev/null || echo 0) ))
+    [ "$_cache_age" -lt 86400 ] 2>/dev/null && _check_needed=0
+  fi
+  if [ "$_check_needed" = "1" ]; then
+    _remote_ver=$(curl -s -m 3 "https://api.github.com/repos/articultur/claude-mem-gateway-sync/releases/latest" 2>/dev/null | python3 -c "import json,sys;print(json.load(sys.stdin).get('tag_name',''))" 2>/dev/null)
+    if [ -n "$_remote_ver" ] && [ "$_remote_ver" != "$_local_ver" ]; then
+      echo "[sync] [$(ts)] UPDATE: local=$_local_ver remote=$_remote_ver — run 'git pull && zsh tools/install.sh --force' to upgrade" >> "$LOG"
+    fi
+    touch "$_cache_file" 2>/dev/null
+  fi
 fi
 
 exit 0

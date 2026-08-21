@@ -8,15 +8,18 @@
 #   zsh diagnose.sh              # Full diagnostic
 #   zsh diagnose.sh --quick      # Quick check (skip slow probes)
 #   zsh diagnose.sh --json       # Machine-readable JSON output
+#   zsh diagnose.sh --repair     # Auto-repair common issues
 
 set -euo pipefail
 
 QUICK=false
 JSON_OUT=false
+REPAIR=false
 for arg in "$@"; do
   case "$arg" in
     --quick) QUICK=true ;;
     --json) JSON_OUT=true ;;
+    --repair) REPAIR=true ;;
   esac
 done
 
@@ -51,6 +54,113 @@ check() {
       FAIL=$((FAIL+1))
       ;;
   esac
+}
+
+# ---- Repair functions ----
+repair() { echo -e "  ${CYAN}🔧${NC} $1"; }
+
+do_repair() {
+  local label="$1" result="$2" detail="$3"
+  case "$result" in
+    OK) echo -e "    ${GREEN}✓${NC} $label${detail:+ — $detail}" ;;
+    SKIP) echo -e "    ${YELLOW}−${NC} $label${detail:+ — $detail}" ;;
+    FAIL) echo -e "    ${RED}✗${NC} $label${detail:+ — $detail}" ;;
+  esac
+}
+
+run_repairs() {
+  echo -e "\n${CYAN}━━━ Auto-Repair ━━━${NC}"
+
+  # 1. Clean stale lock dir
+  LOCKDIR="$HOME/.claude-mem/.env.lock.d"
+  if [ -d "$LOCKDIR" ]; then
+    _lock_age=$(( $(date +%s) - $(stat -f%m "$LOCKDIR" 2>/dev/null || stat -c%Y "$LOCKDIR" 2>/dev/null || echo 0) ))
+    if [ "$_lock_age" -gt 60 ] 2>/dev/null; then
+      rm -rf "$LOCKDIR" 2>/dev/null && do_repair "Stale lock dir" OK "removed ($_lock_age s old)" || do_repair "Stale lock dir" FAIL "could not remove"
+    else
+      do_repair "Stale lock dir" SKIP "active ($_lock_age s old)"
+    fi
+  else
+    do_repair "Stale lock dir" SKIP "not present"
+  fi
+
+  # 2. Fix .env permissions
+  ENVFILE="$HOME/.claude-mem/.env"
+  if [ -f "$ENVFILE" ]; then
+    _perms=$(stat -f%p "$ENVFILE" 2>/dev/null | tail -c 4 || stat -c%a "$ENVFILE" 2>/dev/null)
+    if [ "$_perms" != "600" ]; then
+      chmod 600 "$ENVFILE" 2>/dev/null && do_repair ".env permissions" OK "600 (was $_perms)" || do_repair ".env permissions" FAIL "chmod failed"
+    else
+      do_repair ".env permissions" SKIP "already 600"
+    fi
+    # Also fix backup files
+    for _bak in "$HOME/.claude-mem/.env.bak"*; do
+      [ -f "$_bak" ] || continue
+      _bperms=$(stat -f%p "$_bak" 2>/dev/null | tail -c 4 || stat -c%a "$_bak" 2>/dev/null)
+      [ "$_bperms" = "600" ] && continue
+      chmod 600 "$_bak" 2>/dev/null
+    done
+  else
+    do_repair ".env permissions" SKIP ".env not found"
+  fi
+
+  # 3. Clean chroma orphans
+  _orphans=$(pgrep -f "chroma-mcp --client-type persistent" 2>/dev/null)
+  if [ -n "$_orphans" ]; then
+    _killed=0
+    for _cp in $_orphans; do
+      _cpp=$(ps -o ppid= -p "$_cp" 2>/dev/null | tr -d ' ')
+      kill -TERM "$_cp" 2>/dev/null && _killed=$((_killed+1))
+      [ -n "$_cpp" ] && [ "$_cpp" != "1" ] && kill -TERM "$_cpp" 2>/dev/null
+    done
+    sleep 1
+    for _cp in $(pgrep -f "chroma-mcp --client-type persistent" 2>/dev/null); do
+      kill -KILL "$_cp" 2>/dev/null
+    done
+    do_repair "Chroma orphans" OK "cleaned $_killed process(es)"
+  else
+    do_repair "Chroma orphans" SKIP "none found"
+  fi
+
+  # 4. Fix broken node_modules symlinks
+  _fixed_nm=0
+  for _engine_cache in "$HOME/.codefuse/engine/cc/plugins/cache" "$HOME/.ccswitch/cache/plugins"; do
+    [ -d "$_engine_cache" ] || continue
+    for _owner_dir in "$_engine_cache"/*/* ; do
+      [ -d "$_owner_dir" ] || continue
+      for _ver_dir in "$_owner_dir"/* ; do
+        [ -L "$_ver_dir/node_modules" ] && [ ! -e "$_ver_dir/node_modules" ] || continue
+        rm -f "$_ver_dir/node_modules" 2>/dev/null
+        # Try to re-borrow from ~/.claude cache
+        _rel="${_owner_dir#$_engine_cache/}"
+        _src="$HOME/.claude/plugins/cache/$_rel/$(basename "$_ver_dir")/node_modules"
+        if [ -d "$_src" ]; then
+          ln -s "$_src" "$_ver_dir/node_modules" 2>/dev/null && _fixed_nm=$((_fixed_nm+1))
+        fi
+      done
+    done
+  done
+  [ "$_fixed_nm" -gt 0 ] && do_repair "node_modules symlinks" OK "fixed $_fixed_nm" || do_repair "node_modules symlinks" SKIP "none broken"
+
+  # 5. Clean old backups
+  _old_baks=$(find "$HOME/.claude-mem" -maxdepth 1 -name '.env.bak-*' ! -name '.env.bak-sync-latest' -mtime +7 2>/dev/null | wc -l | tr -d ' ')
+  find "$HOME/.claude-mem" -maxdepth 1 -name '.env.bak-*' ! -name '.env.bak-sync-latest' -mtime +7 -delete 2>/dev/null
+  [ "$_old_baks" -gt 0 ] 2>/dev/null && do_repair "Old backups" OK "removed $_old_baks" || do_repair "Old backups" SKIP "none to remove"
+
+  # 6. SQLite WAL checkpoint
+  DB="$HOME/.claude-mem/claude-mem.db"
+  if [ -f "$DB" ] && command -v sqlite3 >/dev/null 2>&1; then
+    _wal_size=$(wc -c < "${DB}-wal" 2>/dev/null || echo 0)
+    if [ "$_wal_size" -gt 1048576 ] 2>/dev/null; then
+      sqlite3 "$DB" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 && do_repair "SQLite WAL" OK "checkpointed ($_wal_size bytes)" || do_repair "SQLite WAL" FAIL "checkpoint failed"
+    else
+      do_repair "SQLite WAL" SKIP "wal size OK"
+    fi
+  else
+    do_repair "SQLite WAL" SKIP "sqlite3 not available or no DB"
+  fi
+
+  echo ""
 }
 
 # ---- 1. File presence ----
@@ -222,6 +332,11 @@ if [ "$FAIL" -gt 0 ]; then
   echo "  2. Run install.sh to reinstall the hooks"
   echo "  3. Check ~/.claude-mem/logs/claude-mem-env-sync.log for sync errors"
   echo "  4. Manually verify: curl $BASE_ENV/"
+fi
+
+# Run repairs if requested
+if [ "$REPAIR" = true ]; then
+  run_repairs
 fi
 
 # JSON output (machine-readable)

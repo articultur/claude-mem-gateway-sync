@@ -28,8 +28,17 @@
 umask 077
 setopt NULL_GLOB 2>/dev/null || set -o nullglob 2>/dev/null || true
 ts() { date "+%Y-%m-%d %H:%M:%S"; }
+# OS detection
+_OS=$(uname -s)
 LOG="$HOME/.claude-mem/logs/ensure-node-modules.log"
 mkdir -p "$(dirname "$LOG")" 2>/dev/null
+# Log rotation: keep last 1000 lines if >1MB
+if [ -f "$LOG" ]; then
+  _logsize_nm=$(wc -c < "$LOG" 2>/dev/null || echo 0)
+  if [ "$_logsize_nm" -gt 1048576 ] 2>/dev/null; then
+    tail -1000 "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+  fi
+fi
 
 # ---- Configurable: engine cache paths ----
 # Add your gateway engine's plugin cache paths here.

@@ -4,6 +4,39 @@ All notable changes to the claude-mem gateway sync fix project.
 
 ---
 
+## v3.1.0 (2026-08-21) — Cross-Platform & Operability
+
+### Platform Support
+- **Linux compatibility**: OS detection for `stat` format (`-f%m` vs `-c%Y`), lsof fallback
+  to `/proc/net/tcp`, and nullglob handling across zsh/bash
+- **Bash version**: `hooks/claude-mem-sync-env.bash` for Linux users without zsh
+
+### Operability
+- **diagnose.sh --repair**: Auto-repair 6 common issues (stale locks, .env permissions,
+  chroma orphans, broken symlinks, old backups, WAL checkpoint)
+- **install.sh --uninstall**: Clean removal of hooks and settings.json registrations
+- **Log rotation**: Sync and node_modules logs auto-truncate at 1MB
+
+### Robustness Fixes
+- **settings.json creation**: Hook now creates settings.json if missing (previously
+  failed silently and triggered spurious worker restarts)
+- **Worker respawn verification**: After killing the worker for config reload, the hook
+  now polls the health endpoint to confirm the supervisor respawned it
+- **Debounce no longer skips writes**: MODEL-flip debounce still prevents worker kill-storms,
+  but now applies .env and settings.json updates instead of exiting
+- **Precise chroma cleanup**: Orphan cleanup no longer uses broad `pkill` patterns;
+  only kills processes traceable to the claude-mem supervisor
+
+### Security
+- **Backup permission hardening**: Explicit `chmod 600` on `.env.bak-sync-latest`
+
+### Developer Experience
+- **GitHub Actions CI**: shellcheck + syntax validation on push/PR
+- **.shellcheckrc**: Curated disable list for hook-specific patterns
+- **Version self-check**: Hook logs a non-blocking WARN when a newer GitHub release exists
+
+---
+
 ## v3.0.0 (2026-07-10) — Current Stable
 
 ### Security Fixes

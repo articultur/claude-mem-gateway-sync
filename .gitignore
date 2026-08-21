@@ -9,4 +9,4 @@
 *.bak-*
 
 # Lock files
-*.lock.d/
+*.lock.d/.omc/

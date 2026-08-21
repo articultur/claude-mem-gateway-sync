@@ -1,0 +1,14 @@
+# claude-mem-gateway-sync shellcheck configuration
+# These hooks are sourced by Claude Code, not standalone scripts
+
+# SC1090: Can't follow non-constant source (hooks reference ~/.claude paths)
+disable=SC1090
+
+# SC2155: Declare and assign separately (umask + variable init pattern is intentional)
+disable=SC2155
+
+# SC2034: Unused variables (some variables are used by the hook host at runtime)
+disable=SC2034
+
+# SC2129: Consider redirecting to file separately (logging pattern uses >>)
+disable=SC2129

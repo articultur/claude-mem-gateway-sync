@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+
+      - name: Run shellcheck
+        run: shellcheck hooks/*.sh hooks/*.bash tools/*.sh
+
+      - name: Check zsh syntax
+        run: |
+          for f in hooks/*.sh tools/*.sh; do
+            [ -f "$f" ] || continue
+            echo "Checking $f..."
+            zsh -n "$f" || { echo "FAIL: $f"; exit 1; }
+          done
+
+      - name: Check bash syntax
+        run: |
+          for f in hooks/*.bash; do
+            [ -f "$f" ] || continue
+            echo "Checking $f..."
+            bash -n "$f" || { echo "FAIL: $f"; exit 1; }
+          done
+
+      - name: Verify hook permissions
+        run: |
+          for f in hooks/*.sh hooks/*.bash tools/*.sh; do
+            [ -f "$f" ] || continue
+            [ -x "$f" ] || { echo "FAIL: $f is not executable"; exit 1; }
+          done

@@ -18,17 +18,20 @@ set -euo pipefail
 
 FORCE=false
 DRY_RUN=false
+UNINSTALL=false
 for arg in "$@"; do
   case "$arg" in
     --force) FORCE=true ;;
     --dry-run) DRY_RUN=true ;;
+    --uninstall) UNINSTALL=true ;;
     --help|-h)
-      echo "Usage: zsh install.sh [--force] [--dry-run]"
+      echo "Usage: zsh install.sh [--force] [--dry-run] [--uninstall]"
       echo ""
       echo "Installs claude-mem-gateway-sync hooks for dynamic gateway environments."
       echo ""
-      echo "  --force     Skip confirmation prompts, overwrite existing hooks"
-      echo "  --dry-run   Show what would be installed without making changes"
+      echo "  --force      Skip confirmation prompts, overwrite existing hooks"
+      echo "  --dry-run    Show what would be installed without making changes"
+      echo "  --uninstall  Remove hooks and unregister from settings.json"
       exit 0
       ;;
   esac
@@ -60,6 +63,51 @@ say "================================"
 
 if [ "$DRY_RUN" = true ]; then
   warn "DRY RUN mode — no changes will be made"
+fi
+
+# ---- Uninstall mode ----
+if [ "${UNINSTALL:-false}" = true ]; then
+  say "Uninstalling claude-mem-gateway-sync hooks..."
+  say "============================================="
+
+  UNINSTALLED=0
+  for hook in "claude-mem-sync-env.sh" "claude-mem-ensure-node-modules.sh"; do
+    if [ -f "$HOOKS_DIR/$hook" ]; then
+      dry "  → rm $HOOKS_DIR/$hook"
+      [ "$DRY_RUN" = false ] && rm -f "$HOOKS_DIR/$hook"
+      say "  ✓ removed $hook"
+      UNINSTALLED=$((UNINSTALLED+1))
+    else
+      say "  − $hook not found (skip)"
+    fi
+  done
+
+  # Remove from settings.json SessionStart
+  _unreg_result=$(python3 - "$SETTINGS_FILE" "$DRY_RUN" <<'PY'
+import json, sys
+path, dry = sys.argv[1], sys.argv[2] == "true"
+try:
+    s = json.load(open(path))
+    old = s.get("hooks", {}).get("SessionStart", [])
+    new = [h for h in old if not (isinstance(h, dict) and "claude-mem-" in h.get("command", ""))]
+    if len(new) < len(old):
+        if not dry:
+            s["hooks"]["SessionStart"] = new
+            with open(path, "w") as f:
+                json.dump(s, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+        print(f"removed {len(old)-len(new)} registration(s)")
+    else:
+        print("none registered")
+except Exception as e:
+    print(f"error: {e}")
+PY
+  )
+  say "  ✓ settings.json: $_unreg_result"
+
+  echo ""
+  say "Uninstallation complete. Logs preserved at ~/.claude-mem/logs/"
+  exit 0
 fi
 
 # Check source files exist
