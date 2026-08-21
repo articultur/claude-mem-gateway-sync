@@ -55,6 +55,7 @@ err() { echo -e "${RED}[install]${NC} $1"; }
 dry() { [ "$DRY_RUN" = true ] && echo -e "${YELLOW}[dry-run]${NC} $1"; }
 
 HOOK_SYNC="$PROJECT_DIR/hooks/claude-mem-sync-env.sh"
+HOOK_SYNC_BASH="$PROJECT_DIR/hooks/claude-mem-sync-env.bash"
 HOOK_NM="$PROJECT_DIR/hooks/claude-mem-ensure-node-modules.sh"
 
 # ---- Pre-flight checks ----
@@ -71,7 +72,7 @@ if [ "${UNINSTALL:-false}" = true ]; then
   say "============================================="
 
   UNINSTALLED=0
-  for hook in "claude-mem-sync-env.sh" "claude-mem-ensure-node-modules.sh"; do
+  for hook in "claude-mem-sync-env.sh" "claude-mem-sync-env.bash" "claude-mem-ensure-node-modules.sh"; do
     if [ -f "$HOOKS_DIR/$hook" ]; then
       dry "  → rm $HOOKS_DIR/$hook"
       [ "$DRY_RUN" = false ] && rm -f "$HOOKS_DIR/$hook"
@@ -154,6 +155,7 @@ install_hook() {
 }
 
 install_hook "$HOOK_SYNC" "$HOOKS_DIR/claude-mem-sync-env.sh" "sync-env hook"
+install_hook "$HOOK_SYNC_BASH" "$HOOKS_DIR/claude-mem-sync-env.bash" "sync-env hook (bash)"
 install_hook "$HOOK_NM" "$HOOKS_DIR/claude-mem-ensure-node-modules.sh" "ensure-node-modules hook"
 
 # ---- Step 3: Register hooks in settings.json ----
