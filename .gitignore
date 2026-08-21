@@ -1,0 +1,12 @@
+# macOS
+.DS_Store
+
+# Log files
+*.log
+
+# Backup files
+*.bak
+*.bak-*
+
+# Lock files
+*.lock.d/
