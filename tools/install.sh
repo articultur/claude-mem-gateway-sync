@@ -52,7 +52,7 @@ PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 say() { echo -e "${GREEN}[install]${NC} $1"; }
 warn() { echo -e "${YELLOW}[install]${NC} $1"; }
 err() { echo -e "${RED}[install]${NC} $1"; }
-dry() { [ "$DRY_RUN" = true ] && echo -e "${YELLOW}[dry-run]${NC} $1"; }
+dry() { [ "$DRY_RUN" = true ] && echo -e "${YELLOW}[dry-run]${NC} $1" || true; }
 
 HOOK_SYNC="$PROJECT_DIR/hooks/claude-mem-sync-env.sh"
 HOOK_SYNC_BASH="$PROJECT_DIR/hooks/claude-mem-sync-env.bash"

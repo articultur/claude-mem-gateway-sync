@@ -72,8 +72,13 @@ claude-mem's static file-based configuration.
 ```
 SESSION START
      │
-     ├─ Source 1: Direct env vars (ANTHROPIC_BASE_URL, etc.)
-     │           TOKEN sourced ONLY here (process memory)
+     ├─ Source 0: ~/.claude/settings.json env block (TRUSTED truth source)
+     │           GUI switchers (CC Switch.app) and manual configs persist
+     │           ANTHROPIC_* here. Remote URLs trusted (user's own file).
+     │           Highest priority; bypasses hook env-inheritance race.
+     │
+     ├─ Source 1: Direct env vars (ANTHROPIC_BASE_URL, etc.) — fallback
+     │           TOKEN sourced from process memory only
      │
      ├─ Source 1.5: ps --settings fallback
      │              Scans live Claude Code processes for --settings JSON
@@ -88,24 +93,26 @@ SESSION START
      │           NEVER reads TOKEN from log files
      │           Dynamic port probing: tests historical ports for liveness
      │
-     ├─ SECURITY: localhost whitelist check
-     │           BASE_URL must be 127.0.0.1 / localhost / [::1]
-     │           Non-local URLs → REJECTED (MITM prevention)
+     ├─ SECURITY: localhost whitelist (untrusted sources only)
+     │           BASE_URL from Sources 1–3 must be 127.0.0.1 / localhost / [::1]
+     │           Source 0 URLs exempt (settings.json is the credential destination)
      │
-     ├─ If MODEL changed → update settings.json (CLAUD_MEM_MODEL)
+     ├─ If MODEL changed (tier-suffix-normalized) → update settings.json (CLAUDE_MEM_MODEL)
+     │           CLAUDE_MEM_CLAUDE_AUTH_METHOD intentionally untouched
      │
      ├─ If BASE_URL or TOKEN changed → atomic write .env (tmp+mv)
      │
      ├─ Connectivity check → warn if dead
      │
      └─ If config changed → restart worker (with 10s debounce)
-         └─ Pre-clean chroma orphans
+         └─ Pre-clean chroma orphans; respawn verified on discovered port
 ```
 
 **Security invariants**:
-- Token NEVER read from files, ONLY from process env (Source 1)
+- Token NEVER read from untrusted files (only process env or settings.json env block)
 - Token NEVER appears in log output (`<set>` / `<EMPTY>` markers)
-- BASE_URL validated against localhost whitelist
+- BASE_URL from untrusted sources validated against localhost whitelist;
+  settings.json-sourced URLs exempt (user's own credential destination)
 - `.env` permissions forced to `600` (owner read/write only)
 - Atomic writes prevent partial-file reads
 

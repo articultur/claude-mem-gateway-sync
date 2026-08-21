@@ -4,6 +4,53 @@ All notable changes to the claude-mem gateway sync fix project.
 
 ---
 
+## v3.2.0 (2026-08-21) — CC Switch GUI Mode (settings.json-Persisted Credentials)
+
+### New: Source 0 — settings.json env block (trusted truth source)
+- **Problem**: GUI switchers (CC Switch.app) persist `ANTHROPIC_*` directly into
+  `~/.claude/settings.json`'s env block with **remote** base URLs. The localhost
+  whitelist rejected those URLs, so the hook always SKIPped — `.env` stayed stale
+  and claude-mem failed silently after every provider switch.
+- **Fix**: New Source 0 reads the settings.json env block directly (highest
+  priority, ahead of process env). URLs from that file are trusted regardless of
+  host: it is the user's own credential destination, not attacker-writable input.
+  Also bypasses the hook subprocess env-inheritance race entirely.
+- `.bash` variant updated in lockstep.
+
+### Changed
+- **localhost whitelist scoped to untrusted sources**: process-env / ps / log
+  URLs still must be localhost; settings.json-sourced URLs are exempt.
+- **`CLAUDE_MEM_CLAUDE_AUTH_METHOD` no longer written**: the sync hook used to
+  force `"gateway"`, silently overriding hand-configured values (e.g. `"api-key"`).
+- **Model name normalization**: `CLAUDE_MEM_MODEL` comparison strips context-tier
+  suffixes (`[1M]` etc.), so `glm-5.3` (hand-configured) is not churned to
+  `glm-5.3[1M]` (settings.json env). Written values use the normalized name.
+- **Worker health port discovery**: respawn verification and diagnose.sh now
+  discover the worker port (`worker.pid` "port" → `CLAUDE_MEM_WORKER_PORT` →
+  37777) instead of hardcoding 37777, fixing false "worker not responding"
+  warnings on non-default ports.
+- **diagnose.sh trust check**: "BASE_URL is localhost" replaced by "BASE_URL
+  trusted" — PASS when the URL matches the settings.json env block or is
+  localhost; FAIL only for non-local URLs matching no trusted source.
+- **diagnose.sh probe auth**: `/v1/messages` probe now sends both `x-api-key`
+  and `Authorization: Bearer` (gateway-style endpoints accept the latter).
+
+### Fixed
+- **diagnose.sh crashed under `zsh`/`set -u`** (upstream bugs, script never ran
+  past its first check): `local detail="$3"` on two-argument calls raised
+  "parameter not set" → `${3:-}`; `local status=` collided with zsh's read-only
+  special parameter `$status` ("read-only variable") → renamed to `_st`.
+- **Spurious `.env` rewrites**: values in the existing `.env` wrapped in quotes
+  (`KEY="value"` — common in hand-written files) never compared equal to
+  unquoted discovered values, forcing a rewrite + worker kill every session.
+  Comparison now strips surrounding quotes before diffing.
+- **install.sh aborted on fresh machines**: `dry()` returned non-zero when
+  `DRY_RUN=false` (`[ ... ] && echo` short-circuit) and `set -e` killed the
+  installer the first time it needed to create `~/.claude/hooks/`. Now `|| true`.
+
+---
+
+
 ## v3.1.0 (2026-08-21) — Cross-Platform & Operability
 
 ### Platform Support

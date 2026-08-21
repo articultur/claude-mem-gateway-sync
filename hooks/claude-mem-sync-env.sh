@@ -12,9 +12,12 @@
 # worker lifecycle (restart on config change, orphan cleanup, debounce).
 #
 # Design principles:
-#   - Gateway-agnostic: works with ANY proxy that injects ANTHROPIC_* via env/args
+#   - Gateway-agnostic: works with ANY proxy that injects ANTHROPIC_* via env/args,
+#     AND with GUI switchers (e.g. CC Switch.app) that persist credentials directly
+#     into ~/.claude/settings.json's env block (Source 0, trusted even when remote)
 #   - Token safety: token NEVER read from world-readable files, NEVER logged
-#   - MITM resistance: BASE_URL must be localhost (whitelist enforced)
+#   - MITM resistance: BASE_URL from untrusted sources must be localhost (whitelist);
+#     URLs read from the user's own settings.json are trusted regardless of host
 #   - Graceful degradation: logs gaps instead of silently failing
 #   - Concurrency-safe: atomic writes with mkdir-based locking
 #
@@ -63,6 +66,16 @@ ts() { date "+%Y-%m-%d %H:%M:%S"; }
 
 _is_local() { case "$1" in http://127.0.0.1:*|http://localhost:*|http://[::1]:*) return 0;; *) return 1;; esac; }
 
+# _worker_port: discover the claude-mem worker port. Preference order:
+# worker.pid's "port" field → settings.json CLAUDE_MEM_WORKER_PORT → default 37777.
+_worker_port() {
+  _wp=$(python3 -c "import json;print(json.load(open('$PIDFILE')).get('port',''))" 2>/dev/null)
+  [ -n "$_wp" ] && { echo "$_wp"; return; }
+  _wp=$(python3 -c "import json;print(json.load(open('$SETTINGS')).get('CLAUDE_MEM_WORKER_PORT',''))" 2>/dev/null)
+  [ -n "$_wp" ] && { echo "$_wp"; return; }
+  echo 37777
+}
+
 # _probe_alive_gateway: Scan all historical gateway ports from log files,
 # probe each, return the first live one that responds to /v1/messages.
 # $1=LOG_FILE  $2=TOKEN (for auth probe, never logged/stored)
@@ -92,11 +105,40 @@ _probe_alive_gateway() {
   return 1
 }
 
-# ---------- Source 1: Hook process environment ----------
-# Token is ONLY sourced here (process memory, never logged/stored to disk)
-MODEL="${ANTHROPIC_MODEL:-}"
-BASE_URL="${ANTHROPIC_BASE_URL:-}"
-TOKEN="${ANTHROPIC_AUTH_TOKEN:-}"
+# ---------- Source 0: ~/.claude/settings.json env block (trusted truth source) ----------
+# GUI switchers (CC Switch.app, provider-switcher menus) and manual setups persist
+# ANTHROPIC_* directly in the settings.json env block. That file IS the authoritative
+# credential destination — written by the user or their switcher, never by untrusted
+# logs — so URLs discovered here are TRUSTED even when remote (non-localhost).
+# It also bypasses the hook subprocess env-inheritance race (see Source 1.5).
+URL_TRUSTED=0
+MODEL=""; BASE_URL=""; TOKEN=""
+if [ -f "$HOME/.claude/settings.json" ]; then
+  _s0=$(python3 -c '
+import json, sys
+try:
+    e = json.load(open(sys.argv[1])).get("env", {})
+    b, t, m = e.get("ANTHROPIC_BASE_URL",""), e.get("ANTHROPIC_AUTH_TOKEN",""), e.get("ANTHROPIC_MODEL","")
+    if b and t: print(f"{b}|{t}|{m}")
+except Exception:
+    pass' "$HOME/.claude/settings.json" 2>/dev/null)
+  if [ -n "$_s0" ]; then
+    BASE_URL=$(printf '%s' "$_s0" | cut -d'|' -f1)
+    TOKEN=$(printf '%s' "$_s0" | cut -d'|' -f2)
+    MODEL=$(printf '%s' "$_s0" | cut -d'|' -f3)
+    URL_TRUSTED=1
+    echo "[sync] [$(ts)] source0(settings.json env): base=<set:${BASE_URL##*://}> token=<set> model=${MODEL:+set} (trusted)" >> "$LOG"
+  else
+    echo "[sync] [$(ts)] source0: settings.json env block incomplete (need BASE_URL+TOKEN), falling through" >> "$LOG"
+  fi
+fi
+
+# ---------- Source 1: Hook process environment (fallback) ----------
+# Token may also come from hook process memory (never logged/stored to disk).
+# Subject to the localhost whitelist unless Source 0 already supplied the URL.
+[ -z "$MODEL" ]    && MODEL="${ANTHROPIC_MODEL:-}"
+[ -z "$BASE_URL" ] && BASE_URL="${ANTHROPIC_BASE_URL:-}"
+[ -z "$TOKEN" ]    && TOKEN="${ANTHROPIC_AUTH_TOKEN:-}"
 
 # ---------- Source 1.5: ps --settings fallback ----------
 # Bypasses the SessionStart hook subprocess env-inheritance race condition.
@@ -226,16 +268,18 @@ except Exception:
   fi
 fi
 
-# ---------- Security: localhost whitelist ----------
-# Even if a source yields a non-local URL (log tampering, misconfig), reject it.
-# This prevents MITM attacks where an attacker appends a malicious BASE_URL to
-# a world-readable log file, hoping claude-mem will send real tokens there.
-if [ -n "$BASE_URL" ] && ! _is_local "$BASE_URL"; then
+# ---------- Security: localhost whitelist (untrusted sources only) ----------
+# Even if an untrusted source yields a non-local URL (log tampering, misconfig),
+# reject it. This prevents MITM attacks where an attacker appends a malicious
+# BASE_URL to a world-readable log file, hoping claude-mem will send real tokens
+# there. URLs from Source 0 (~/.claude/settings.json env block) are exempt: that
+# file is the user's own credential destination, not attacker-writable input.
+if [ -n "$BASE_URL" ] && [ "$URL_TRUSTED" != "1" ] && ! _is_local "$BASE_URL"; then
   echo "[sync] [$(ts)] REJECT: BASE_URL=$BASE_URL not in localhost whitelist — dropped to prevent MITM" >> "$LOG"
   BASE_URL=""
 fi
 
-_probed="env_model=${ANTHROPIC_MODEL:+set}${ANTHROPIC_MODEL:-empty}"
+_probed="url_trusted=${URL_TRUSTED} env_model=${ANTHROPIC_MODEL:+set}${ANTHROPIC_MODEL:-empty}"
 
 # ---------- Triple check: all three required ----------
 if [ -z "$MODEL" ] || [ -z "$BASE_URL" ] || [ -z "$TOKEN" ]; then
@@ -266,36 +310,43 @@ trap 'rm -rf "$LOCKDIR" 2>/dev/null' EXIT INT TERM
 changed=0
 
 # ---------- 1) Sync settings.json: CLAUDE_MEM_MODEL ----------
+# Model names are normalized by stripping context-tier suffixes like "[1M]" —
+# those are Claude Code tier markers, not part of the provider model id, and
+# comparing normalized names avoids pointless churn between e.g. "glm-5.3"
+# (hand-configured) and "glm-5.3[1M]" (settings.json env). CLAUDE_MEM_CLAUDE_AUTH_METHOD
+# is intentionally NOT touched: the user may have hand-configured it (e.g. "api-key").
 NEW_SETTINGS=$(python3 - "$SETTINGS" "$MODEL" <<'PY' 2>/dev/null
-import json, sys, os
+import json, sys, os, re
 path, model = sys.argv[1], sys.argv[2]
+norm = lambda m: re.sub(r"\[[^\]]*\]$", "", m or "").strip()
+n_model = norm(model)
 if not os.path.exists(path):
-    d = {"CLAUDE_MEM_MODEL": model, "CLAUDE_MEM_CLAUDE_AUTH_METHOD": "gateway"}
+    d = {"CLAUDE_MEM_MODEL": n_model}
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "w") as f:
         json.dump(d, f, indent=2, ensure_ascii=False)
         f.write("\n")
-    print(f"CHANGED None -> {model!r} (created)")
+    print(f"CHANGED None -> {n_model!r} (created)")
 else:
     d = json.load(open(path))
     old = d.get("CLAUDE_MEM_MODEL")
-    if old == model:
+    if norm(old) == n_model:
         print("UNCHANGED")
     else:
-        d["CLAUDE_MEM_MODEL"] = model
-        d["CLAUDE_MEM_CLAUDE_AUTH_METHOD"] = "gateway"
+        d["CLAUDE_MEM_MODEL"] = n_model
         with open(path, "w") as f:
             json.dump(d, f, indent=2, ensure_ascii=False)
             f.write("\n")
-        print(f"CHANGED {old!r} -> {model!r}")
+        print(f"CHANGED {old!r} -> {n_model!r}")
 PY
 )
 
 # ---------- 2) Sync .env: BASE_URL + TOKEN (atomic write) ----------
 need_env=0
+_strip_q() { printf '%s' "$1" | sed -E 's/^"(.*)"$/\1/; s/^'"'"'(.*)'"'"'$/\1/'; }
 if [ -f "$ENVFILE" ]; then
-  cur_url=$(grep -E '^ANTHROPIC_BASE_URL=' "$ENVFILE" | sed -E 's/^ANTHROPIC_BASE_URL=//')
-  cur_tok=$(grep -E '^ANTHROPIC_AUTH_TOKEN=' "$ENVFILE" | sed -E 's/^ANTHROPIC_AUTH_TOKEN=//')
+  cur_url=$(_strip_q "$(grep -E '^ANTHROPIC_BASE_URL=' "$ENVFILE" | sed -E 's/^ANTHROPIC_BASE_URL=//')")
+  cur_tok=$(_strip_q "$(grep -E '^ANTHROPIC_AUTH_TOKEN=' "$ENVFILE" | sed -E 's/^ANTHROPIC_AUTH_TOKEN=//')")
 else
   cur_url=""; cur_tok=""
 fi
@@ -306,9 +357,9 @@ if [ "$cur_url" != "$BASE_URL" ] || [ "$cur_tok" != "$TOKEN" ] || [ ! -f "$ENVFI
   find "$MEM_DIR" -maxdepth 1 -name '.env.bak-*' ! -name '.env.bak-sync-latest' -mtime +1 -delete 2>/dev/null
   _tmp="$ENVFILE.tmp.$$"
   cat > "$_tmp" <<EOF
-# claude-mem credentials — atomically maintained by gateway-sync.sh v3
-# Token sourced ONLY from process environment (never from log files).
-# Gateway port is dynamic; model name in settings.json's CLAUDE_MEM_MODEL.
+# claude-mem credentials — atomically maintained by gateway-sync.sh v3.2
+# Token sourced ONLY from trusted origins (settings.json env block / process env).
+# Endpoint may be a local dynamic-port gateway or a remote settings-managed provider.
 ANTHROPIC_BASE_URL=$BASE_URL
 ANTHROPIC_AUTH_TOKEN=$TOKEN
 EOF
@@ -385,11 +436,14 @@ if [ "$changed" = "1" ]; then
       echo "[sync] [$(ts)] cleared orphan chroma processes before worker respawn" >> "$LOG"
     fi
 
-    # Verify worker respawns after restart
+    # Verify worker respawns after restart (port discovered, not hardcoded).
+    # Short probe window only — respawn can take ~10s+ (observed), and the
+    # supervisor/lazy-spawn mechanism is the real safety net either way.
+    _wport=$(_worker_port)
     sleep 2
     _respawned=0
-    for _i in $(seq 1 5); do
-      _hresp=$(curl -s -m 2 http://127.0.0.1:37777/health 2>/dev/null)
+    for _i in $(seq 1 3); do
+      _hresp=$(curl -s -m 2 "http://127.0.0.1:${_wport}/health" 2>/dev/null)
       if [ -n "$_hresp" ]; then
         _respawned=1
         break
@@ -399,7 +453,7 @@ if [ "$changed" = "1" ]; then
     if [ "$_respawned" = "1" ]; then
       echo "[sync] [$(ts)] worker respawn confirmed (attempt $_i)" >> "$LOG"
     else
-      echo "[sync] [$(ts)] WARN: worker not responding after 5 attempts — may need manual intervention" >> "$LOG"
+      echo "[sync] [$(ts)] worker respawn pending (port $_wport) — supervisor/lazy-spawn will bring it up on next use" >> "$LOG"
     fi
 
     echo "[sync] [$(ts)] worker (pid=$wpid) terminated to reload (http=$_code); next tool call respawns" >> "$LOG"

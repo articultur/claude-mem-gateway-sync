@@ -96,12 +96,18 @@ Any proxy that:
 
 ### Three-Source Resolution Chain
 
-The sync hook (`claude-mem-sync-env.sh`) discovers credentials from three independent
+The sync hook (`claude-mem-sync-env.sh`) discovers credentials from multiple independent
 sources, in priority order:
 
 ```
-Source 1:  Process environment (ANTHROPIC_* env vars)
-           └─ Token sourced ONLY here (process memory, never from files)
+Source 0:  ~/.claude/settings.json env block (new in v3.2)
+           └─ TRUSTED truth source: GUI switchers (CC Switch.app) and manual
+              configs persist ANTHROPIC_* here, often with REMOTE base URLs.
+              Trusted regardless of host — this file IS the credential
+              destination, not attacker-writable input. Also bypasses the
+              hook subprocess env-inheritance race condition.
+Source 1:  Process environment (ANTHROPIC_* env vars) — fallback
+           └─ Token sourced from process memory, never from untrusted files
 Source 1.5: ps --settings fallback (new in v3)
            └─ Bypasses hook subprocess env-inheritance race condition
 Source 2:  Login shell ($SHELL -lc 'echo $ANTHROPIC_BASE_URL')
@@ -113,9 +119,11 @@ Source 3:  Gateway log files (BASE_URL + MODEL only, NEVER token)
 ### Security Constraints
 
 - **Token NEVER from log files**: Source 3 (gateway logs) only reads BASE_URL and MODEL.
-  Token is ONLY accepted from Source 1 (process memory).
-- **localhost whitelist**: BASE_URL must match `http://127.0.0.1:*`, `http://localhost:*`,
-  or `http://[::1]:*`. Non-local URLs are rejected to prevent MITM via log tampering.
+  Token is accepted only from Source 0 (settings.json env block) or Source 1 (process memory).
+- **localhost whitelist for untrusted sources**: BASE_URL discovered via Sources 1–3
+  must match `http://127.0.0.1:*`, `http://localhost:*`, or `http://[::1]:*` — non-local
+  URLs are rejected to prevent MITM via log tampering. Source 0 URLs are exempt:
+  `~/.claude/settings.json` is the user's own credential destination.
 - **Token never logged**: Log entries use `<set>` / `<EMPTY>` status markers, never the
   raw token value.
 

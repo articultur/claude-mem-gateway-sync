@@ -36,13 +36,16 @@
 │                                                     │
 │  ① claude-mem-ensure-node-modules.sh ─ 依赖修复      │
 │  ② claude-mem-sync-env.sh           ─ 凭证同步       │
-│     ├─ Source 1:   进程环境变量（Token 唯一来源）       │
+│     ├─ Source 0:   settings.json env 块（可信真相源， │
+│     │              CC Switch 等 GUI 切换器的落盘位置， │
+│     │              远程 URL 亦信任）                  │
+│     ├─ Source 1:   进程环境变量（回退）               │
 │     ├─ Source 1.5: ps --settings 回退               │
 │     ├─ Source 2:   Login shell 回退                 │
 │     └─ Source 3:   网关日志文件动态端口探测             │
 │                                                     │
-│     安全: Token 不落日志 | BASE_URL 仅 localhost       │
-│     原子写入 | mkdir 锁 | 10s 防抖                     │
+│     安全: Token 不落日志 | 不可信来源仅 localhost，     │
+│     settings.json 来源豁免 | 原子写入 | mkdir 锁 | 防抖 │
 └─────────────────┬───────────────────────────────────┘
                   │
                   ▼
@@ -88,10 +91,11 @@ zsh tools/diagnose.sh
 
 ## 支持的网关
 
+✅ **CC Switch（GUI 模式）** — 直接把 `ANTHROPIC_*` 写进 `~/.claude/settings.json` env 块（远程 URL）。由 Source 0 直读该文件同步，切换供应商后下一个会话自动跟上；`CLAUDE_MEM_MODEL` 按 `[1M]` 等档位后缀规范化比较，避免覆盖手动配置  
 ✅ **codefuse** — 引擎启动时 `--settings env` 注入，端口动态分配  
-✅ **ccSwitch** — CLI 启动时 `--settings env` 注入，端口动态分配  
+✅ **ccSwitch（CLI 模式）** — CLI 启动时 `--settings env` 注入，端口动态分配  
 ✅ **LiteLLM Proxy** — 通过 shell profile 或 wrapper 脚本 `export` 方式  
-✅ **自定义代理** — 只要通过环境变量或 `--settings` 注入 `ANTHROPIC_*` 即可  
+✅ **自定义代理** — 只要通过环境变量、`--settings` 或 settings.json env 块提供 `ANTHROPIC_*` 即可  
 
 项目不绑定任何特定代理实现。可通过配置 `GATEWAY_LOG_PATHS` 和 `ENGINE_CACHE_PATHS` 扩展。
 
@@ -103,7 +107,8 @@ zsh tools/diagnose.sh
 - `.env` 文件权限强制 `600`
 
 ### 🛡️ MITM 防护
-- `BASE_URL` 必须匹配 localhost 白名单（`127.0.0.1` / `localhost` / `[::1]`）
+- **不可信来源**（进程 env、ps、日志）发现的 `BASE_URL` 必须匹配 localhost 白名单（`127.0.0.1` / `localhost` / `[::1]`）
+- **Source 0 豁免**：`~/.claude/settings.json` env 块是用户自己的凭证配置目的地（CC Switch / 手动配置写入），从中读到的 URL 无论是否 localhost 均信任
 - 非本地 URL 会被拒绝 —— 即使攻击者往日志文件追加恶意 URL 也无效
 
 ### 🔄 优雅降级

@@ -41,12 +41,16 @@ dynamic gateway environment:
 │                                                     │
 │  ① claude-mem-ensure-node-modules.sh ─ dependency   │
 │  ② claude-mem-sync-env.sh           ─ credential    │
-│     ├─ Source 1:   Process env (Token ONLY source)   │
+│     ├─ Source 0:   settings.json env block (trusted  │
+│     │              truth source for GUI switchers    │
+│     │              like CC Switch.app; remote OK)    │
+│     ├─ Source 1:   Process env (fallback)            │
 │     ├─ Source 1.5: ps --settings fallback            │
 │     ├─ Source 2:   Login shell fallback              │
 │     └─ Source 3:   Gateway log port probing          │
 │                                                     │
-│     Security: No token logging | localhost only      │
+│     Security: No token logging | localhost-only for  │
+│     untrusted sources, settings.json exempt          │
 │     Atomic writes | mkdir lock | 10s debounce         │
 └─────────────────┬───────────────────────────────────┘
                   │
@@ -94,10 +98,16 @@ zsh tools/diagnose.sh
 
 ## Supported Gateways
 
+✅ **CC Switch (GUI mode)** — persists `ANTHROPIC_*` directly into the
+`~/.claude/settings.json` env block (remote URLs). Source 0 reads that file
+directly, so claude-mem catches up on the next session after every provider
+switch. `CLAUDE_MEM_MODEL` is compared with context-tier suffixes (`[1M]`)
+normalized, so hand-configured names are not churned  
 ✅ **codefuse** — `--settings env` injected at engine start, dynamic ports  
-✅ **ccSwitch** — `--settings env` injected at CLI start, dynamic ports  
+✅ **ccSwitch (CLI mode)** — `--settings env` injected at CLI start, dynamic ports  
 ✅ **LiteLLM Proxy** — `export` in shell profile or wrapper script  
-✅ **Custom proxy** — Any proxy that injects `ANTHROPIC_*` via env or `--settings`  
+✅ **Custom proxy** — Any proxy that injects `ANTHROPIC_*` via env, `--settings`,
+or the settings.json env block  
 
 The project does not bind to any specific proxy implementation. Extend by
 configuring `GATEWAY_LOG_PATHS` and `ENGINE_CACHE_PATHS`.
@@ -110,7 +120,10 @@ configuring `GATEWAY_LOG_PATHS` and `ENGINE_CACHE_PATHS`.
 - `.env` file permissions forced to `600`
 
 ### 🛡️ MITM Resistance
-- `BASE_URL` must match localhost whitelist (`127.0.0.1` / `localhost` / `[::1]`)
+- `BASE_URL` from **untrusted sources** (process env, ps, logs) must match the
+  localhost whitelist (`127.0.0.1` / `localhost` / `[::1]`)
+- **Source 0 exemption**: URLs read from `~/.claude/settings.json`'s env block —
+  the user's own credential destination — are trusted regardless of host
 - Non-local URLs are rejected — even if an attacker appends a malicious URL to a
   world-readable log file
 

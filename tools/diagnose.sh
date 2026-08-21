@@ -34,13 +34,18 @@ MEM_DIR="$HOME/.claude-mem"
 SETTINGS="$MEM_DIR/settings.json"
 ENVFILE="$MEM_DIR/.env"
 PIDFILE="$MEM_DIR/worker.pid"
-HEALTH_URL="http://127.0.0.1:37777/health"
+# Discover worker port: worker.pid "port" → settings CLAUDE_MEM_WORKER_PORT → default
+WORKER_PORT=$(python3 -c "import json;print(json.load(open('$PIDFILE')).get('port',''))" 2>/dev/null || echo "")
+[ -z "$WORKER_PORT" ] && WORKER_PORT=$(python3 -c "import json;print(json.load(open('$SETTINGS')).get('CLAUDE_MEM_WORKER_PORT',''))" 2>/dev/null || echo "")
+[ -z "$WORKER_PORT" ] && WORKER_PORT=37777
+HEALTH_URL="http://127.0.0.1:${WORKER_PORT}/health"
 
 header() { echo -e "\n${CYAN}━━━ $1 ━━━${NC}"; }
 
 check() {
-  local label="$1" status="$2" detail="$3"
-  case "$status" in
+  # NB: "status" is a read-only special parameter in zsh — use _st
+  local label="$1" _st="$2" detail="${3:-}"
+  case "$_st" in
     PASS)
       echo -e "  ${GREEN}✓${NC} $label${detail:+ — $detail}"
       PASS=$((PASS+1))
@@ -60,7 +65,7 @@ check() {
 repair() { echo -e "  ${CYAN}🔧${NC} $1"; }
 
 do_repair() {
-  local label="$1" result="$2" detail="$3"
+  local label="$1" result="$2" detail="${3:-}"
   case "$result" in
     OK) echo -e "    ${GREEN}✓${NC} $label${detail:+ — $detail}" ;;
     SKIP) echo -e "    ${YELLOW}−${NC} $label${detail:+ — $detail}" ;;
@@ -182,14 +187,21 @@ if [ -f "$SETTINGS" ] && [ -f "$ENVFILE" ]; then
   [ -n "$BASE_ENV" ] && check "ANTHROPIC_BASE_URL configured" PASS "$BASE_ENV" || check "ANTHROPIC_BASE_URL configured" FAIL "empty"
   [ -n "$TOK_ENV" ] && check "ANTHROPIC_AUTH_TOKEN configured" PASS "len=${#TOK_ENV}" || check "ANTHROPIC_AUTH_TOKEN configured" FAIL "empty"
 
-  # Check if BASE_URL is localhost
+  # Check BASE_URL trust: PASS if it matches the settings.json env block (the
+  # user's own credential destination — CC Switch / manual config), or if localhost.
+  # Non-local URLs that match NO trusted source are flagged (possible MITM).
   if [ -n "$BASE_ENV" ]; then
+    _settings_base=$(python3 -c "import json;print(json.load(open('$HOME/.claude/settings.json')).get('env',{}).get('ANTHROPIC_BASE_URL',''))" 2>/dev/null || echo "")
     case "$BASE_ENV" in
       http://127.0.0.1:*|http://localhost:*|http://[::1]:*)
-        check "BASE_URL is localhost" PASS
+        check "BASE_URL trusted" PASS "localhost"
         ;;
       *)
-        check "BASE_URL is localhost" FAIL "$BASE_ENV — non-localhost, possible MITM risk!"
+        if [ -n "$_settings_base" ] && [ "$_settings_base" = "$BASE_ENV" ]; then
+          check "BASE_URL trusted" PASS "matches ~/.claude/settings.json env (settings-managed provider)"
+        else
+          check "BASE_URL trusted" FAIL "$BASE_ENV — non-localhost and not in settings.json, possible MITM risk!"
+        fi
         ;;
     esac
   fi
@@ -213,6 +225,7 @@ if [ "$QUICK" != true ]; then
       MSG_RESP=$(curl -s -m 6 -X POST "$BASE_ENV/v1/messages" \
         -H "content-type: application/json" \
         -H "x-api-key: $TOK_ENV" \
+        -H "Authorization: Bearer $TOK_ENV" \
         -H "anthropic-version: 2023-06-01" \
         -d '{"model":"probe","max_tokens":4,"messages":[{"role":"user","content":"1"}]}' 2>/dev/null | head -c 100)
       case "$MSG_RESP" in
