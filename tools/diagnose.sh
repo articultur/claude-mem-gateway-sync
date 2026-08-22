@@ -137,7 +137,7 @@ run_repairs() {
         [ -L "$_ver_dir/node_modules" ] && [ ! -e "$_ver_dir/node_modules" ] || continue
         rm -f "$_ver_dir/node_modules" 2>/dev/null
         # Try to re-borrow from ~/.claude cache
-        _rel="${_owner_dir#$_engine_cache/}"
+        _rel="${_owner_dir#"$_engine_cache/"}"
         _src="$HOME/.claude/plugins/cache/$_rel/$(basename "$_ver_dir")/node_modules"
         if [ -d "$_src" ]; then
           ln -s "$_src" "$_ver_dir/node_modules" 2>/dev/null && _fixed_nm=$((_fixed_nm+1))
@@ -193,7 +193,7 @@ if [ -f "$SETTINGS" ] && [ -f "$ENVFILE" ]; then
   if [ -n "$BASE_ENV" ]; then
     _settings_base=$(python3 -c "import json;print(json.load(open('$HOME/.claude/settings.json')).get('env',{}).get('ANTHROPIC_BASE_URL',''))" 2>/dev/null || echo "")
     case "$BASE_ENV" in
-      http://127.0.0.1:*|http://localhost:*|http://[::1]:*)
+      http://127.0.0.1:*|http://localhost:*|http://\[::1\]:*)
         check "BASE_URL trusted" PASS "localhost"
         ;;
       *)
@@ -344,7 +344,7 @@ if [ "$FAIL" -gt 0 ]; then
   echo "  1. Ensure your gateway proxy is running"
   echo "  2. Run install.sh to reinstall the hooks"
   echo "  3. Check ~/.claude-mem/logs/claude-mem-env-sync.log for sync errors"
-  echo "  4. Manually verify: curl $BASE_ENV/"
+  echo "  4. Manually verify: curl ${BASE_ENV:-<BASE_URL unknown>}/"
 fi
 
 # Run repairs if requested

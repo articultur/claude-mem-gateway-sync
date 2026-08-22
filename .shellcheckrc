@@ -12,3 +12,18 @@ disable=SC2034
 
 # SC2129: Consider redirecting to file separately (logging pattern uses >>)
 disable=SC2129
+
+# SC2015: `[ -f x ] && check PASS || check FAIL` — the check function always
+# returns 0, so the || branch only runs when the test is false (intended)
+disable=SC2015
+
+# SC2009: grepping `ps` output is deliberate — we need the full command line to
+# parse --settings JSON; pgrep -f output is not stable for that
+disable=SC2009
+
+# SC2102: `http://[::1]:*` is a literal IPv6 pattern, not a character range
+disable=SC2102
+
+# SC2012: `ls -lh | awk` is used for human-readable file sizes; find -printf
+# is GNU-only and unavailable on macOS/BSD
+disable=SC2012

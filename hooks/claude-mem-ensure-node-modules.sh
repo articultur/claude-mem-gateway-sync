@@ -64,7 +64,7 @@ for engine_cache in "${ENGINE_CACHE_PATHS[@]}"; do
   # Iterate: <engine_cache>/<owner>/<plugin>/<version>
   for owner_dir in "$engine_cache"/*/* ; do
     [ -d "$owner_dir" ] || continue
-    rel="${owner_dir#$engine_cache/}"           # e.g. thedotmack/claude-mem
+    rel="${owner_dir#"$engine_cache/"}"           # e.g. thedotmack/claude-mem
     for ver_dir in "$owner_dir"/* ; do
       [ -d "$ver_dir/scripts" ] || continue
       # Only care about plugins with .cjs bundles

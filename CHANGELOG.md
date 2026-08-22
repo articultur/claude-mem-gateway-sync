@@ -4,6 +4,76 @@ All notable changes to the claude-mem gateway sync fix project.
 
 ---
 
+## v3.3.0 (2026-08-22) — Pre-write Model Validity Probe + Review Hardening
+
+### Hook: refuse to sync a bad model (both .sh/.bash variants)
+- New pre-write guard: when the resolved config would CHANGE on disk, the hook
+  probes the model with a minimal `POST /v1/messages` (max_tokens=8) before
+  persisting anything.
+  - Explicit **model-class** API error (message/type/code mentions the model,
+    e.g. z.ai 1214 "modelCode 不存在") → sync refused, WARN logged, config untouched
+  - Other API errors (authentication_error / 429 rate limit / quota / upstream
+    5xx passthrough) → sync proceeds — they are not the model's fault, and
+    blocking the whole triple on them would starve claude-mem silently
+  - Network-level failure (offline / DNS / gateway down) → sync proceeds
+    (offline tolerance — graceful degradation beats false positives)
+  - Unchanged fast path skips the probe entirely (zero per-session cost)
+  - Probe sends BOTH `x-api-key` and `Authorization: Bearer` (via `curl -K -`
+    stdin config, so the token never enters the process argv / ps output)
+- Motivation: 2026-08-21 incident — a polluted `ANTHROPIC_MODEL` propagated to
+  claude-mem and failed 100% of SDK calls silently.
+
+### Review hardening (full independent code review, all findings fixed)
+- **C1 (critical)**: a corrupted `~/.claude-mem/settings.json` used to yield an
+  empty `NEW_SETTINGS` that compared as "changed" → kill-worker loop every
+  session on a file that never heals. Now reported as `PARSE_ERROR`/empty and
+  explicitly NOT treated as a change; loud ERR log names the file and remedy.
+  Regression-tested (`tests/regressions.bats`).
+- **M5**: `settings.json` writes are now atomic (`tempfile` + `os.replace`) —
+  the torn-write window that could create the C1 corruption is closed.
+- **H1**: bash variant crashed (`wpid: unbound variable`) on the debounce path
+  under `set -u`; `wpid` is now initialized unconditionally.
+- **H2**: bash variant's chroma sweep + respawn probe ran OUTSIDE the debounce
+  guard (kill could happen despite "skipping kill"); block restructured to
+  match the zsh variant.
+- **M1**: chroma sweep is ownership-checked — only true orphans (ppid 1) or
+  processes whose parent belongs to claude-mem are killed; the user's own
+  chroma instances from other projects are never touched.
+- **M2**: worker port is cached BEFORE the PIDFILE is removed; respawn
+  verification no longer falls back to the wrong default port.
+- **M3**: `install.sh` only deploys the version file when hooks were actually
+  copied (or are already identical) — a stale-hook + new-version-file state no
+  longer permanently silences the update hint.
+- **M4**: probe auth headers moved to `curl -K -` (token no longer ps-visible);
+  SECURITY.md's macOS `ps` visibility statement corrected.
+- **L1**: the IPv6 localhost pattern `http://[::1]:*` was an unescaped
+  character class and never matched — now escaped and regression-tested.
+- **L3/L4/L6**: model normalization strips leading whitespace; log rotation
+  temp files are `$$`-suffixed; `.env` header comment version bumped.
+- **L8**: `install.sh` backs up a corrupt `~/.claude/settings.json` before
+  rebuilding it from `{}`.
+
+### Tests: sandbox guard (root-cause fix for the 2026-08-21 incident)
+- `tests/test_helpers.bash`: all mutating helpers (`write_cc_settings`,
+  `write_mem_env`, `write_mem_settings`, `run_sync_hook*`) now refuse to run
+  unless `HOME == SANDBOX` (i.e. `setup_sandbox` is active). A missing
+  `setup_sandbox` call now fails the test loudly instead of writing the real
+  `~/.claude` — which is exactly how the incident's fake triple leaked.
+- Suite-wide debounce pre-arming: `setup_sandbox` writes `.last-restart=now`
+  so changed=1 cases never run the real kill/chroma/respawn machinery against
+  the host; kill-path tests opt in explicitly (review M6).
+- Mock gateway records received auth headers; new `tests/regressions.bats`
+  (7 cases) pins C1/H3/H4/L1/M2 behaviors. 33 tests total, all green.
+- New `tests/sandbox-guard.bats` (4 cases) pinning the guard behavior.
+
+### Fix: diagnose.sh `set -u` crash
+- `tools/diagnose.sh` referenced `$BASE_ENV` unguarded; when
+  `~/.claude-mem/settings.json` is missing the variable is never assigned and
+  zsh `set -u` aborted the script right at the summary (the red test left over
+  from v3.2.0). Now uses `${BASE_ENV:-<BASE_URL unknown>}`.
+
+---
+
 ## v3.2.0 (2026-08-21) — CC Switch GUI Mode (settings.json-Persisted Credentials)
 
 ### New: Source 0 — settings.json env block (trusted truth source)

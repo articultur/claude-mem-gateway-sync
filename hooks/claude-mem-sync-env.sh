@@ -35,11 +35,12 @@ SETTINGS="$MEM_DIR/settings.json"
 ENVFILE="$MEM_DIR/.env"
 PIDFILE="$MEM_DIR/worker.pid"
 LOG="$MEM_DIR/logs/claude-mem-env-sync.log"
-# Log rotation: keep last 2000 lines if >1MB
+# Log rotation: keep last 2000 lines if >1MB ($$ suffix so concurrent
+# sessions can't interleave writes into each other's rotation temp file)
 if [ -f "$LOG" ]; then
   _logsize=$(wc -c < "$LOG" 2>/dev/null || echo 0)
   if [ "$_logsize" -gt 1048576 ] 2>/dev/null; then
-    tail -2000 "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+    tail -2000 "$LOG" > "$LOG.tmp.$$" 2>/dev/null && mv "$LOG.tmp.$$" "$LOG"
   fi
 fi
 LOCKDIR="$ENVFILE.lock.d"
@@ -64,7 +65,7 @@ case "$_OS" in
 esac
 ts() { date "+%Y-%m-%d %H:%M:%S"; }
 
-_is_local() { case "$1" in http://127.0.0.1:*|http://localhost:*|http://[::1]:*) return 0;; *) return 1;; esac; }
+_is_local() { case "$1" in http://127.0.0.1:*|http://localhost:*|http://\[::1\]:*) return 0;; *) return 1;; esac; }
 
 # _worker_port: discover the claude-mem worker port. Preference order:
 # worker.pid's "port" field → settings.json CLAUDE_MEM_WORKER_PORT → default 37777.
@@ -87,7 +88,7 @@ _probe_alive_gateway() {
     grep -aoE 'ANTHROPIC_BASE_URL[": ]+http://127\.0\.0\.1:[0-9]+' | \
     grep -aoE '[0-9]+$' | awk '!seen[$0]++')
   [ -z "$_ports" ] && return 1
-  while read _p; do
+  while read -r _p; do
     [ -z "$_p" ] && continue
     _url="http://127.0.0.1:$_p"
     _code=$(curl -s -m 2 -o /dev/null -w '%{http_code}' "$_url/" 2>/dev/null)
@@ -309,41 +310,123 @@ trap 'rm -rf "$LOCKDIR" 2>/dev/null' EXIT INT TERM
 
 changed=0
 
+# ---------- Pre-write guard: model validity probe (only when config would change) ----------
+# A bad model (deprecated, renamed, or polluted config — e.g. z.ai error 1214)
+# fails 100% of SDK calls. Before persisting NEW values, probe the model with a
+# minimal /v1/messages call:
+#   - explicit MODEL error (message/type/code mentions the model) → refuse to sync
+#   - other API errors (429/quota/auth/5xx passthrough)          → proceed (not model's fault)
+#   - network failure (timeout/DNS/refused)                       → proceed (offline tolerance)
+# The unchanged fast path skips the probe entirely — zero per-session cost.
+# Auth headers are passed via `curl -K -` (stdin) so the token never appears in
+# the process argv (ps-visible). Both x-api-key and Bearer are sent, matching
+# the ANTHROPIC_AUTH_TOKEN auth path used in production.
+_strip_q() { printf '%s' "$1" | sed -E 's/^"(.*)"$/\1/; s/^'"'"'(.*)'"'"'$/\1/'; }
+_norm_model=$(printf '%s' "$MODEL" | sed -E 's/^[[:space:]]*//; s/\[[^]]*\]$//; s/[[:space:]]*$//')
+_pw_url=""; _pw_tok=""
+if [ -f "$ENVFILE" ]; then
+  _pw_url=$(_strip_q "$(grep -E '^ANTHROPIC_BASE_URL=' "$ENVFILE" | sed -E 's/^ANTHROPIC_BASE_URL=//')")
+  _pw_tok=$(_strip_q "$(grep -E '^ANTHROPIC_AUTH_TOKEN=' "$ENVFILE" | sed -E 's/^ANTHROPIC_AUTH_TOKEN=//')")
+fi
+_pw_model=$(python3 -c "import json;print(json.load(open('$SETTINGS')).get('CLAUDE_MEM_MODEL',''))" 2>/dev/null)
+if [ "$_pw_url" != "$BASE_URL" ] || [ "$_pw_tok" != "$TOKEN" ] || [ "$_pw_model" != "$_norm_model" ]; then
+  _mj=$(python3 -c 'import json,sys;print(json.dumps(sys.argv[1]))' "$_norm_model" 2>/dev/null)
+  [ -z "$_mj" ] && _mj="\"$_norm_model\""
+  _probe_resp=$(printf 'header = "Authorization: Bearer %s"\nheader = "x-api-key: %s"\n' "$TOKEN" "$TOKEN" | \
+    curl -s -m 6 -X POST "$BASE_URL/v1/messages" -K - \
+    -H "content-type: application/json" -H "anthropic-version: 2023-06-01" \
+    -d "{\"model\":$_mj,\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"1\"}]}" 2>/dev/null)
+  _probe_rc=$?
+  _probe_verdict=UNKNOWN
+  if [ "$_probe_rc" = "0" ] && [ -n "$_probe_resp" ]; then
+    _probe_verdict=$(printf '%s' "$_probe_resp" | python3 -c '
+import sys, json
+try:
+    d = json.loads(sys.stdin.read())
+    if not (isinstance(d, dict) and d.get("type") == "error"):
+        print("OK"); raise SystemExit
+    err = d.get("error") or {}
+    etype = str(err.get("type", "")).lower()
+    msg = str(err.get("message", "")).lower()
+    ecode = str(err.get("code", "")).lower()
+    modelish = "model" in msg or "model" in etype or "model" in ecode or ecode == "1214"
+    # Only a confirmed MODEL error vetoes the sync. Auth (401/403), rate-limit
+    # (429), quota and upstream 5xx passthroughs are NOT the model'"'"'s fault —
+    # blocking the whole triple on them would starve claude-mem silently.
+    print("BAD" if modelish else "INCONCLUSIVE")
+except SystemExit:
+    pass
+except Exception:
+    print("UNKNOWN")
+' 2>/dev/null)
+    [ -z "$_probe_verdict" ] && _probe_verdict=UNKNOWN
+  fi
+  case "$_probe_verdict" in
+    BAD)
+      _perr=$(printf '%s' "$_probe_resp" | python3 -c '
+import sys, json
+try: print(str(json.loads(sys.stdin.read()).get("error", {}).get("message", ""))[:120])
+except Exception: print("")
+' 2>/dev/null)
+      echo "[sync] [$(ts)] REJECT: model probe failed for '${_norm_model}' (${_perr:-API error}) — refusing to sync bad config" >> "$LOG"
+      exit 0
+      ;;
+    OK) echo "[sync] [$(ts)] model probe OK: ${_norm_model}" >> "$LOG" ;;
+    *)  echo "[sync] [$(ts)] model probe inconclusive (curl rc=$_probe_rc, verdict=$_probe_verdict) — proceeding (offline tolerance / non-model error)" >> "$LOG" ;;
+  esac
+fi
+
 # ---------- 1) Sync settings.json: CLAUDE_MEM_MODEL ----------
 # Model names are normalized by stripping context-tier suffixes like "[1M]" —
 # those are Claude Code tier markers, not part of the provider model id, and
 # comparing normalized names avoids pointless churn between e.g. "glm-5.3"
 # (hand-configured) and "glm-5.3[1M]" (settings.json env). CLAUDE_MEM_CLAUDE_AUTH_METHOD
 # is intentionally NOT touched: the user may have hand-configured it (e.g. "api-key").
+# Writes are ATOMIC (tmp + os.replace) — this file has 90+ keys owned by
+# claude-mem; a torn write would corrupt it and starve every later sync.
+# An unparseable file is reported as PARSE_ERROR and left alone — it must NOT
+# be treated as "changed" (that would kill the worker every session on a file
+# that never heals; see review C1).
 NEW_SETTINGS=$(python3 - "$SETTINGS" "$MODEL" <<'PY' 2>/dev/null
-import json, sys, os, re
+import json, sys, os, re, tempfile
 path, model = sys.argv[1], sys.argv[2]
 norm = lambda m: re.sub(r"\[[^\]]*\]$", "", m or "").strip()
 n_model = norm(model)
+
+def atomic_write(p, obj):
+    d = os.path.dirname(p) or "."
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".settings.tmp.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(obj, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp, p)
+    except Exception:
+        try: os.unlink(tmp)
+        except Exception: pass
+        raise
+
 if not os.path.exists(path):
-    d = {"CLAUDE_MEM_MODEL": n_model}
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w") as f:
-        json.dump(d, f, indent=2, ensure_ascii=False)
-        f.write("\n")
+    atomic_write(path, {"CLAUDE_MEM_MODEL": n_model})
     print(f"CHANGED None -> {n_model!r} (created)")
 else:
-    d = json.load(open(path))
+    try:
+        d = json.load(open(path))
+    except Exception:
+        print("PARSE_ERROR")
+        raise SystemExit(0)
     old = d.get("CLAUDE_MEM_MODEL")
     if norm(old) == n_model:
         print("UNCHANGED")
     else:
         d["CLAUDE_MEM_MODEL"] = n_model
-        with open(path, "w") as f:
-            json.dump(d, f, indent=2, ensure_ascii=False)
-            f.write("\n")
+        atomic_write(path, d)
         print(f"CHANGED {old!r} -> {n_model!r}")
 PY
 )
 
 # ---------- 2) Sync .env: BASE_URL + TOKEN (atomic write) ----------
 need_env=0
-_strip_q() { printf '%s' "$1" | sed -E 's/^"(.*)"$/\1/; s/^'"'"'(.*)'"'"'$/\1/'; }
 if [ -f "$ENVFILE" ]; then
   cur_url=$(_strip_q "$(grep -E '^ANTHROPIC_BASE_URL=' "$ENVFILE" | sed -E 's/^ANTHROPIC_BASE_URL=//')")
   cur_tok=$(_strip_q "$(grep -E '^ANTHROPIC_AUTH_TOKEN=' "$ENVFILE" | sed -E 's/^ANTHROPIC_AUTH_TOKEN=//')")
@@ -357,7 +440,7 @@ if [ "$cur_url" != "$BASE_URL" ] || [ "$cur_tok" != "$TOKEN" ] || [ ! -f "$ENVFI
   find "$MEM_DIR" -maxdepth 1 -name '.env.bak-*' ! -name '.env.bak-sync-latest' -mtime +1 -delete 2>/dev/null
   _tmp="$ENVFILE.tmp.$$"
   cat > "$_tmp" <<EOF
-# claude-mem credentials — atomically maintained by gateway-sync.sh v3.2
+# claude-mem credentials — atomically maintained by gateway-sync.sh v3.3
 # Token sourced ONLY from trusted origins (settings.json env block / process env).
 # Endpoint may be a local dynamic-port gateway or a remote settings-managed provider.
 ANTHROPIC_BASE_URL=$BASE_URL
@@ -369,10 +452,22 @@ EOF
   echo "[sync] [$(ts)] env updated (atomic): $cur_url → $BASE_URL" >> "$LOG"
 fi
 
-if [ "$NEW_SETTINGS" != "UNCHANGED" ]; then
-  changed=1
-  echo "[sync] [$(ts)] settings CLAUDE_MEM_MODEL $NEW_SETTINGS" >> "$LOG"
-fi
+case "$NEW_SETTINGS" in
+  PARSE_ERROR)
+    # Corrupted settings.json must NOT be treated as a change — that path
+    # kills the worker every session on a file that never heals (review C1).
+    echo "[sync] [$(ts)] ERR: $SETTINGS is unparseable — skipping model sync this run; repair it manually (tools/diagnose.sh --repair) or restore from a backup" >> "$LOG"
+    ;;
+  "")
+    # Empty result = python3 missing or crashed mid-heredoc. Not "changed".
+    echo "[sync] [$(ts)] ERR: settings sync produced no result (python3 missing or failed) — treating as no-change" >> "$LOG"
+    ;;
+  UNCHANGED) ;;
+  *)
+    changed=1
+    echo "[sync] [$(ts)] settings CLAUDE_MEM_MODEL $NEW_SETTINGS" >> "$LOG"
+    ;;
+esac
 
 # ---------- 3) Connectivity check ----------
 _ck=$(grep -E '^ANTHROPIC_BASE_URL=' "$ENVFILE" | sed -E 's/^ANTHROPIC_BASE_URL=//')
@@ -384,6 +479,10 @@ esac
 
 # ---------- 4) Worker restart on config change (with debounce) ----------
 if [ "$changed" = "1" ]; then
+  # Cache the worker port BEFORE any kill removes the PIDFILE — its "port"
+  # field is the primary discovery source (review M2).
+  _wport=$(_worker_port)
+  wpid=""
   skip_kill=0
   _now=$(date +%s)
   if [ -f "$MEM_DIR/.last-restart" ]; then
@@ -397,7 +496,6 @@ if [ "$changed" = "1" ]; then
     echo "$_now" > "$MEM_DIR/.last-restart"
   fi
   if [ "$skip_kill" = "0" ]; then
-    wpid=""
     [ -f "$PIDFILE" ] && wpid=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('pid',''))" "$PIDFILE" 2>/dev/null)
     if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null; then
       kill -TERM "$wpid" 2>/dev/null
@@ -410,36 +508,43 @@ if [ "$changed" = "1" ]; then
     fi
     rm -f "$PIDFILE"
 
-    # Pre-clean residual chroma orphans before worker respawn
-    # Only kill chroma processes whose parent is the claude-mem supervisor (not arbitrary uvx)
-    _sup_pid=$(pgrep -f "claude-mem.*supervisor" 2>/dev/null | head -1)
+    # Pre-clean residual chroma orphans before worker respawn.
+    # Ownership-checked: only kill chroma processes that are true orphans
+    # (ppid == 1) or whose parent belongs to claude-mem — never the user's own
+    # chroma instances from other projects (review M1).
     _orphans=$(pgrep -f "chroma-mcp --client-type persistent" 2>/dev/null)
     if [ -n "$_orphans" ]; then
       for _cp in $_orphans; do
         _cpp=$(ps -o ppid= -p "$_cp" 2>/dev/null | tr -d ' ')
+        _own=0
+        [ -z "$_cpp" ] || [ "$_cpp" = "1" ] && _own=1
+        if [ "$_own" = "0" ]; then
+          _ppcmd=$(ps -o command= -p "$_cpp" 2>/dev/null)
+          case "$_ppcmd" in *claude-mem*|*worker-service*|*mcp-server*) _own=1 ;; esac
+        fi
+        [ "$_own" = "1" ] || continue
         kill -TERM "$_cp" 2>/dev/null
-        [ -n "$_cpp" ] && [ "$_cpp" != "1" ] && kill -TERM "$_cpp" 2>/dev/null
+        if [ "$_own" = "1" ] && [ -n "$_cpp" ] && [ "$_cpp" != "1" ]; then
+          kill -TERM "$_cpp" 2>/dev/null
+        fi
       done
       sleep 1
       for _cp in $(pgrep -f "chroma-mcp --client-type persistent" 2>/dev/null); do
-        kill -KILL "$_cp" 2>/dev/null
+        _cpp=$(ps -o ppid= -p "$_cp" 2>/dev/null | tr -d ' ')
+        _own=0
+        [ -z "$_cpp" ] || [ "$_cpp" = "1" ] && _own=1
+        if [ "$_own" = "0" ]; then
+          _ppcmd=$(ps -o command= -p "$_cpp" 2>/dev/null)
+          case "$_ppcmd" in *claude-mem*|*worker-service*|*mcp-server*) _own=1 ;; esac
+        fi
+        [ "$_own" = "1" ] && kill -KILL "$_cp" 2>/dev/null
       done
-      # Only kill uvx processes that are children of the chroma-mcp we just cleaned
-      if [ -n "$_sup_pid" ]; then
-        for _uvx in $(pgrep -f "uvx --python" 2>/dev/null); do
-          _uvx_ppid=$(ps -o ppid= -p "$_uvx" 2>/dev/null | tr -d ' ')
-          # Check if this uvx is a descendant of the supervisor
-          _ancestor=$(ps -o ppid= -p "$_uvx_ppid" 2>/dev/null | tr -d ' ')
-          [ "$_ancestor" = "$_sup_pid" ] || [ "$_uvx_ppid" = "$_sup_pid" ] && kill -KILL "$_uvx" 2>/dev/null
-        done
-      fi
-      echo "[sync] [$(ts)] cleared orphan chroma processes before worker respawn" >> "$LOG"
+      echo "[sync] [$(ts)] cleared claude-mem-owned chroma processes before worker respawn" >> "$LOG"
     fi
 
-    # Verify worker respawns after restart (port discovered, not hardcoded).
+    # Verify worker respawns after restart (port cached above, pre-kill).
     # Short probe window only — respawn can take ~10s+ (observed), and the
     # supervisor/lazy-spawn mechanism is the real safety net either way.
-    _wport=$(_worker_port)
     sleep 2
     _respawned=0
     for _i in $(seq 1 3); do

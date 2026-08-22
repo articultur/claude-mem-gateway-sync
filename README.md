@@ -3,7 +3,7 @@
 > 🔧 修复 claude-mem 在动态网关环境下的静默失效问题 —— 通用方案，不绑定任何特定代理
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Platform: macOS Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)]()
+![Platform: macOS Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)
 
 [English](README_EN.md) | 中文
 
@@ -79,14 +79,18 @@ zsh tools/diagnose.sh
 
 | 文件 | 用途 |
 |------|------|
-| `hooks/claude-mem-sync-env.sh` | **核心**：三源凭证发现 + 安全约束 + worker 生命周期管理 |
+| `hooks/claude-mem-sync-env.sh` | **核心**：多源凭证发现（Source 0–3）+ 安全约束 + 模型有效性探测 + worker 生命周期管理 |
+| `hooks/claude-mem-sync-env.bash` | bash 移植版（Linux），与 zsh 版语义同步 |
 | `hooks/claude-mem-ensure-node-modules.sh` | 修复引擎镜像缺少 `node_modules` 导致的 MODULE_NOT_FOUND |
-| `tools/install.sh` | 一键安装脚本，自动注册 SessionStart hooks |
-| `tools/diagnose.sh` | 健康检查工具（7 大类检查，支持 --json） |
+| `tools/install.sh` | 一键安装脚本（`--dry-run` / `--force` / `--uninstall`），部署版本文件 |
+| `tools/diagnose.sh` | 健康检查工具（7 大类检查，`--quick` / `--json` / `--repair`） |
+| `tests/` | BATS 测试套件（沙箱 HOME 隔离 + 强制守卫 + mock 网关模型探测用例） |
 | `docs/ROOT_CAUSE.md` | 根因分析：为什么所有动态网关都有这个问题 |
 | `docs/ARCHITECTURE.md` | 架构文档：数据流、组件、安全模型 |
 | `docs/BUG_TRACKING.md` | 已知上游 bug 追踪（10+ issue） |
 | `CHANGELOG.md` | 版本历史：v1 → v2 → v3 |
+| `CONTRIBUTING.md` | 贡献指南：双版同步规则、shell 陷阱清单、安全不变量 |
+| `SECURITY.md` | 安全策略：token 生命周期、威胁模型、漏洞报告 |
 | `.claude/skills/claude-mem-gateway-sync.md` | Claude Code skill 定义 |
 
 ## 支持的网关

@@ -12,11 +12,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install shellcheck and zsh
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck zsh
+      - name: Install shellcheck, actionlint and zsh
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck zsh
+          curl -sSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash | bash
+          sudo mv actionlint /usr/local/bin/
+
+      - name: Lint workflow files
+        run: actionlint
 
       - name: Run shellcheck
-        run: shellcheck hooks/*.sh hooks/*.bash tools/*.sh
+        # .sh files are zsh — shellcheck has no zsh support (SC1071), so lint
+        # them under the bash dialect as an approximation (known limitation).
+        run: |
+          shellcheck -s bash hooks/*.sh tools/*.sh
+          shellcheck hooks/*.bash
 
       - name: Check zsh syntax
         run: |
@@ -40,3 +50,51 @@ jobs:
             [ -f "$f" ] || continue
             [ -x "$f" ] || { echo "FAIL: $f is not executable"; exit 1; }
           done
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install bats-core and zsh
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq bats zsh
+
+      - name: Run BATS test suite
+        run: bats tests/ --tap
+
+  install-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install zsh
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq zsh
+
+      - name: Clean-environment install (fresh HOME)
+        run: |
+          # Simulate a fresh machine: empty HOME, no prior ~/.claude or ~/.claude-mem
+          FRESH="$(mktemp -d)"
+          export HOME="$FRESH"
+          zsh tools/install.sh
+          test -x "$HOME/.claude/hooks/claude-mem-sync-env.sh"
+          test -f "$HOME/.claude/hooks/.claude-mem-gateway-sync.version"
+          grep -q "claude-mem-sync-env.sh" "$HOME/.claude/settings.json"
+          # Hook must survive a first run against an empty environment (skip path, no crash)
+          zsh "$HOME/.claude/hooks/claude-mem-sync-env.sh"
+
+      - name: Diagnose runs against fresh install
+        run: |
+          # diagnose --quick must exit 0 on a fresh (mostly empty) install
+          FRESH="$(mktemp -d)"
+          export HOME="$FRESH"
+          zsh tools/install.sh >/dev/null
+          zsh tools/diagnose.sh --quick
+
+      - name: Uninstall is clean
+        run: |
+          FRESH="$(mktemp -d)"
+          export HOME="$FRESH"
+          zsh tools/install.sh >/dev/null
+          zsh tools/install.sh --uninstall >/dev/null
+          test ! -f "$HOME/.claude/hooks/claude-mem-sync-env.sh"
+          ! grep -q "claude-mem-sync-env.sh" "$HOME/.claude/settings.json"

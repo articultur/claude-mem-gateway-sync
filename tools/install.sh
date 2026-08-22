@@ -83,6 +83,13 @@ if [ "${UNINSTALL:-false}" = true ]; then
     fi
   done
 
+  # Remove the version file (owned by this installer)
+  if [ -f "$HOOKS_DIR/.claude-mem-gateway-sync.version" ]; then
+    dry "  → rm $HOOKS_DIR/.claude-mem-gateway-sync.version"
+    [ "$DRY_RUN" = false ] && rm -f "$HOOKS_DIR/.claude-mem-gateway-sync.version"
+    say "  ✓ removed version file"
+  fi
+
   # Remove from settings.json SessionStart
   _unreg_result=$(python3 - "$SETTINGS_FILE" "$DRY_RUN" <<'PY'
 import json, sys
@@ -137,9 +144,8 @@ say "Step 2/4: Installing hooks..."
 install_hook() {
   local src="$1" dst="$2" name="$3"
   if [ -f "$dst" ] && [ "$FORCE" != true ]; then
-    warn "  $name already exists at $dst"
-    warn "  Use --force to overwrite, or back it up manually first."
-    return 1
+    warn "  $name already exists at $dst (keeping existing; use --force to overwrite)"
+    return 0
   fi
   if [ -f "$dst" ] && [ "$FORCE" = true ]; then
     cp "$dst" "$dst.bak-$(date +%Y%m%d-%H%M%S)" 2>/dev/null
@@ -149,10 +155,12 @@ install_hook() {
   if [ "$DRY_RUN" = false ]; then
     cp "$src" "$dst"
     chmod +x "$dst"
+    COPIED=$((COPIED+1))
   fi
   say "  ✓ $name installed"
   return 0
 }
+COPIED=0
 
 install_hook "$HOOK_SYNC" "$HOOKS_DIR/claude-mem-sync-env.sh" "sync-env hook"
 install_hook "$HOOK_SYNC_BASH" "$HOOKS_DIR/claude-mem-sync-env.bash" "sync-env hook (bash)"
@@ -168,10 +176,18 @@ import json, sys
 settings_path = sys.argv[1]
 dry_run = sys.argv[2] == "true"
 
-# Load or create settings
+# Load or create settings; back up a corrupt file before starting fresh so the
+# user's recoverable content is never silently discarded
 try:
     settings = json.load(open(settings_path))
-except (FileNotFoundError, json.JSONDecodeError):
+except FileNotFoundError:
+    settings = {}
+except json.JSONDecodeError:
+    import os, time
+    try:
+        os.replace(settings_path, settings_path + ".bak-corrupt-" + str(int(time.time())))
+    except Exception:
+        pass
     settings = {}
 
 hooks = settings.setdefault("hooks", {})
@@ -227,6 +243,29 @@ result=$(register_hooks 2>&1) || {
   exit 1
 }
 say "  ✓ $result"
+
+# Deploy the version file read by the sync hook's self-update check
+# (hooks/claude-mem-sync-env.sh reads ~/.claude/hooks/.claude-mem-gateway-sync.version).
+# ONLY when hooks were actually copied (or already identical) — deploying a new
+# version file over stale hooks would permanently silence the update hint
+# (review M3).
+if [ -f "$PROJECT_DIR/.version" ]; then
+  _hooks_current=false
+  if [ "$COPIED" -gt 0 ]; then
+    _hooks_current=true
+  elif cmp -s "$HOOK_SYNC" "$HOOKS_DIR/claude-mem-sync-env.sh" 2>/dev/null; then
+    _hooks_current=true
+  fi
+  if [ "$_hooks_current" = true ]; then
+    dry "  → cp $PROJECT_DIR/.version → $HOOKS_DIR/.claude-mem-gateway-sync.version"
+    if [ "$DRY_RUN" = false ]; then
+      cp "$PROJECT_DIR/.version" "$HOOKS_DIR/.claude-mem-gateway-sync.version"
+    fi
+    say "  ✓ version file deployed ($(cat "$PROJECT_DIR/.version"))"
+  else
+    warn "  version file NOT deployed — hooks on disk are stale (use --force to update them)"
+  fi
+fi
 
 # ---- Step 4: Verify ----
 say "Step 4/4: Verification..."

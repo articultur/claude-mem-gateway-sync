@@ -3,7 +3,7 @@
 > 🔧 Fix claude-mem's silent failures in dynamic gateway environments — gateway-agnostic, no proxy lock-in
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Platform: macOS Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)]()
+![Platform: macOS Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)
 
 [中文](README.md) | English
 
@@ -86,14 +86,18 @@ zsh tools/diagnose.sh
 
 | File | Purpose |
 |------|---------|
-| `hooks/claude-mem-sync-env.sh` | **Core**: three-source credential discovery + security + worker lifecycle |
+| `hooks/claude-mem-sync-env.sh` | **Core**: multi-source credential discovery (Source 0–3) + security + model validity probe + worker lifecycle |
+| `hooks/claude-mem-sync-env.bash` | bash port (Linux), kept in semantic lockstep with the zsh variant |
 | `hooks/claude-mem-ensure-node-modules.sh` | Fix MODULE_NOT_FOUND from missing `node_modules` in engine mirrors |
-| `tools/install.sh` | One-command installer, auto-registers SessionStart hooks |
-| `tools/diagnose.sh` | Health check tool (7 categories, `--json` support) |
+| `tools/install.sh` | One-command installer (`--dry-run` / `--force` / `--uninstall`), deploys the version file |
+| `tools/diagnose.sh` | Health check tool (7 categories, `--quick` / `--json` / `--repair`) |
+| `tests/` | BATS test suite (sandboxed HOME + enforced guard + mock-gateway probe cases) |
 | `docs/ROOT_CAUSE.md` | Root cause analysis: why ALL dynamic gateways have this problem |
 | `docs/ARCHITECTURE.md` | Architecture: data flow, components, security model |
 | `docs/BUG_TRACKING.md` | Known upstream bug tracking (10+ issues) |
 | `CHANGELOG.md` | Version history: v1 → v2 → v3 |
+| `CONTRIBUTING.md` | Contributing: dual-variant sync rules, shell trap checklist, security invariants |
+| `SECURITY.md` | Security policy: token lifecycle, threat model, vulnerability reporting |
 | `.claude/skills/claude-mem-gateway-sync.md` | Claude Code skill definition |
 
 ## Supported Gateways
